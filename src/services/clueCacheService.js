@@ -1,5 +1,6 @@
 import { doc, getDoc, setDoc, collection, getDocs, deleteDoc, query, where } from 'firebase/firestore';
 import { db } from './firebaseService';
+import { isClueValid } from './clueValidator';
 
 // Cache clue bersifat GLOBAL per-tempat (dibagikan semua user).
 // Memakai koleksi 'clue_cache' (sudah ada rules). Doc ID = `${city}__${slug}`
@@ -15,14 +16,21 @@ const placeKey = (city, placeName) =>
 
 /**
  * Ambil clue satu tempat dari cache global.
- * @returns {Object|null} clueData atau null kalau belum pernah dibuat
+ * Clue yang gagal validasi (Mandarin/Inggris/fallback) dianggap cache miss.
+ * @returns {Object|null} clueData atau null kalau belum ada / tidak valid
  */
 export const getPlaceClue = async (city, placeName) => {
   try {
     const docRef = doc(db, CLUE_COLLECTION, placeKey(city, placeName));
     const docSnap = await getDoc(docRef);
     if (!docSnap.exists()) return null;
-    return docSnap.data().clue || null;
+
+    const clue = docSnap.data().clue || null;
+    if (!isClueValid(clue, placeName)) {
+      console.warn(`[ClueCache] Clue "${placeName}" gagal validasi, dianggap cache miss`);
+      return null;
+    }
+    return clue;
   } catch (error) {
     console.error('[ClueCache] getPlaceClue failed:', error);
     return null;
@@ -31,8 +39,13 @@ export const getPlaceClue = async (city, placeName) => {
 
 /**
  * Simpan clue satu tempat ke cache global.
+ * Clue yang gagal validasi atau fallback generik tidak disimpan.
  */
 export const savePlaceClue = async (city, placeName, clue) => {
+  if (!isClueValid(clue, placeName)) {
+    console.warn(`[ClueCache] Clue "${placeName}" tidak disimpan (gagal validasi atau fallback)`);
+    return;
+  }
   try {
     const docRef = doc(db, CLUE_COLLECTION, placeKey(city, placeName));
     await setDoc(docRef, {
@@ -47,8 +60,8 @@ export const savePlaceClue = async (city, placeName, clue) => {
 };
 
 /**
- * Ambil himpunan nama tempat yang SUDAH punya clue untuk satu kota.
- * Dipakai untuk menentukan batch uncached tanpa nembak Gemini.
+ * Ambil himpunan nama tempat yang SUDAH punya clue VALID untuk satu kota.
+ * Doc yang gagal validasi tidak dihitung, jadi ikut digenerate ulang oleh warm-up.
  * @returns {Promise<Set<string>>}
  */
 export const getCachedPlaceNames = async (city) => {
@@ -58,8 +71,8 @@ export const getCachedPlaceNames = async (city) => {
     const snapshot = await getDocs(q);
     const names = new Set();
     snapshot.forEach((docSnap) => {
-      const name = docSnap.data().place_name;
-      if (name) names.add(name);
+      const data = docSnap.data();
+      if (data.place_name && isClueValid(data.clue, data.place_name)) names.add(data.place_name);
     });
     return names;
   } catch (error) {

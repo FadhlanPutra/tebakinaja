@@ -1,9 +1,9 @@
 import { useContext, useEffect, useRef } from 'react';
 import { GameContext } from '../context/GameContext';
 import { fetchPlacesByCity } from '../services/placesService';
-import { generateGameClue, generateGameCluesBatch } from '../services/geminiService';
+import { generateGameClue, generateGameCluesBatch, ClueQualityError } from '../services/geminiService';
 import { getPlaceWeights, incrementPlaceWeight, pickWeightedPlace } from '../services/placeWeightService';
-import { getPlaceClue, savePlaceClue, getCachedPlaceNames, cleanupOldClues } from '../services/clueCacheService';
+import { getPlaceClue, savePlaceClue, cleanupOldClues } from '../services/clueCacheService';
 import confetti from 'canvas-confetti';
 import Fuse from 'fuse.js';
 
@@ -30,11 +30,14 @@ const METHOD_MULT = { MCQ: 0.7, MAP: 1.0, TEXT: 1.5 };
 
 // Batch: berapa tempat dibuat clue-nya dalam 1 request Gemini
 const CLUE_BATCH_SIZE = 10;
-// Berapa kali 1 batch di-retry kalau JSON gagal/kepotong
-const CLUE_BATCH_RETRIES = 2;
 
 // Dedup generate clue per tempat lintas pemanggil (cegah request Gemini ganda)
 const inFlightClues = new Map();
+
+// Circuit breaker: kalau model baru gagal (jaringan/limit), skip model sementara
+// supaya tiap ronde tidak nunggu timeout ~40 detik sebelum ke cache.
+let modelDownUntil = 0;
+
 // Cleanup cache Firestore cukup 1x per hari, bukan tiap startGame
 const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const CLEANUP_STORAGE_KEY = 'tebakinaja_clue_cleanup';
@@ -237,61 +240,49 @@ export const useGameLogic = () => {
   };
 
   /**
-   * Ambil clue satu tempat dari cache per-tempat (global). Kalau belum ada,
-   * generate 1 BATCH (maks CLUE_BATCH_SIZE tempat uncached) dalam 1 request
-   * Gemini, simpan semua ke Firestore, lalu kembalikan clue tempat ini.
+   * Ambil clue satu tempat. Urutan:
+   * 1. Model (Gemini -> Nutaraline) — 1 batch maks CLUE_BATCH_SIZE tempat, hasilnya
+   *    disimpan ke cache global.
+   * 2. Cache Firebase — kalau model gagal/di-skip/hasilnya ditolak untuk tempat ini.
+   * 3. Generate single — kalau cache juga kosong.
    */
   const generateClueForPlace = async (place, placesList, city, preferredPlaces = []) => {
-    const cached = await getPlaceClue(city, place.name);
-    if (cached) return cached;
-
-    // Kumpulkan batch tempat yang belum punya clue. Prioritaskan tempat yang
-    // memang akan dipakai (roundPlaces) agar 1 request menghangatkan banyak ronde.
-    const cachedNames = await getCachedPlaceNames(city);
     const batch = [];
-    const addCandidate = (p) => {
-      if (!p || batch.length >= CLUE_BATCH_SIZE) return;
-      if (cachedNames.has(p.name)) return;
-      if (batch.some(b => b.name === p.name)) return;
-      batch.push(p);
+    const add = (p) => {
+      if (p && batch.length < CLUE_BATCH_SIZE && !batch.some((b) => b.name === p.name)) batch.push(p);
     };
+    add(place);
+    preferredPlaces.forEach(add);
+    placesList.forEach(add);
 
-    preferredPlaces.forEach(addCandidate);
-    addCandidate(place);
-    for (const p of placesList) {
-      if (batch.length >= CLUE_BATCH_SIZE) break;
-      addCandidate(p);
-    }
-
-    // Generate batch dengan retry (1 request per percobaan, sekuensial)
-    let results = null;
-    for (let attempt = 0; attempt <= CLUE_BATCH_RETRIES && !results; attempt++) {
+    // 1. Model dulu
+    if (Date.now() > modelDownUntil) {
       try {
-        results = await generateGameCluesBatch(batch, placesList);
-      } catch (error) {
-        console.warn(`[GameLogic] Batch attempt ${attempt + 1} failed:`, error.message);
+        const results = await generateGameCluesBatch(batch, placesList);
+        await Promise.all(
+          batch.map(async (p) => {
+            const c = results.get(p.name);
+            if (c) await savePlaceClue(city, p.name, c); // isi/refresh cache
+          })
+        );
+        const clue = results.get(place.name);
+        if (clue) return clue;
+      } catch (e) {
+        if (e instanceof ClueQualityError) {
+          // Model sehat, hasilnya saja yang jelek: cukup pakai cache untuk tempat ini
+          console.warn('[GameLogic] Hasil model ditolak, pakai cache:', e.message);
+        } else {
+          console.warn('[GameLogic] Model gagal, fallback ke cache:', e.message);
+          modelDownUntil = Date.now() + 5 * 60 * 1000; // skip model 5 menit
+        }
       }
     }
 
-    if (!results || results.size === 0) {
-      // Fallback: generate tempat ini saja agar ronde tidak macet
-      const single = await generateGameClue(place, placesList);
-      await savePlaceClue(city, place.name, single);
-      return single;
-    }
+    // 2. Fallback: cache Firebase
+    const cached = await getPlaceClue(city, place.name);
+    if (cached) return cached;
 
-    // Simpan semua hasil batch ke cache global
-    await Promise.all(
-      batch.map(async (p) => {
-        const clue = results.get(p.name);
-        if (clue) await savePlaceClue(city, p.name, clue);
-      })
-    );
-
-    const clue = results.get(place.name);
-    if (clue) return clue;
-
-    // Tempat ini tidak ada di hasil batch — generate & simpan sendiri
+    // 3. Terakhir: generate single (hanya kalau cache miss)
     const single = await generateGameClue(place, placesList);
     await savePlaceClue(city, place.name, single);
     return single;

@@ -1,10 +1,25 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
+import { isClueValid } from './clueValidator';
+
+/**
+ * Dilempar saat hasil model ditolak (JSON rusak, bahasa salah, tidak ada entri valid).
+ * Beda dari error jaringan/limit: model-nya sendiri sehat.
+ */
+export class ClueQualityError extends Error {}
+
+const LANGUAGE_RULES = `
+ATURAN BAHASA:
+- Seluruh konten respons WAJIB berbahasa Indonesia, termasuk clue dan fun_fact.
+- DILARANG memakai bahasa Inggris, Mandarin, atau bahasa lain, kecuali nama resmi tempat/properti/istilah khusus yang memang bagian dari identitas aslinya.
+- JANGAN menerjemahkan nama tempat meskipun berbahasa asing.
+- accepted_answers wajib ditulis dengan huruf Latin, sesuai cara orang Indonesia menyebutnya.
+`;
 
 /**
  * Abstraction layer to call Gemini API either directly (Direct Mode)
- * or through the backend proxy (Proxy Mode)
+ * or through the backend proxy (Proxy Mode).
  * @param {string} prompt - The prompt to send to Gemini
- * @returns {Promise<string>} The generated text
+ * @returns {Promise<{text: string, source: 'gemini'|'nutaraline'}>}
  */
 export const generateClue = async (prompt) => {
   const API_KEY = import.meta.env.VITE_GEMINI_API_KEY;
@@ -35,7 +50,7 @@ export const generateClue = async (prompt) => {
       }
       const data = await res.json();
       if (!data.text) throw new Error('Nutaraline fallback: respons kosong');
-      return data.text;
+      return { text: data.text, source: 'nutaraline' };
     } catch (err) {
       clearTimeout(timeoutId);
       throw err;
@@ -44,7 +59,6 @@ export const generateClue = async (prompt) => {
 
   try {
     if (API_KEY) {
-      // console.log('[GeminiService] Running in Direct Mode (Frontend SDK)');
       const genAI = new GoogleGenerativeAI(API_KEY);
       const MODEL = import.meta.env.VITE_GEMINI_MODEL || "gemini-3.1-flash-lite";
       const model = genAI.getGenerativeModel({ model: MODEL });
@@ -68,10 +82,8 @@ export const generateClue = async (prompt) => {
         generationConfig: { temperature: 0.7, responseMimeType: "application/json" }
       });
 
-      return result.response.text();
+      return { text: result.response.text(), source: 'gemini' };
     } else {
-      // console.log('[GeminiService] Running in Proxy Mode (Backend Server)');
-
       // Gemini dicoba 1x saja (backend juga 1x, tanpa retry). Gagal apa pun,
       // termasuk 429/503 -> langsung fallback ke Nutaraline. Timeout > timeout backend (12 dtk).
       const MAX_RETRIES = 1;
@@ -82,8 +94,6 @@ export const generateClue = async (prompt) => {
         const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
         try {
-          // console.log(`[GeminiService] Attempt ${attempt}/${MAX_RETRIES}...`);
-
           const response = await fetch(`${BACKEND_URL}/api/generate-clue`, {
             method: 'POST',
             headers: {
@@ -96,8 +106,6 @@ export const generateClue = async (prompt) => {
 
           clearTimeout(timeoutId);
 
-          // console.log('[GeminiService] Response status:', response.status);
-
           if (!response.ok) {
             const errorText = await response.text().catch(() => '');
             throw new Error(`Gagal memanggil backend proxy: ${response.status} ${response.statusText}. ${errorText}`);
@@ -105,7 +113,7 @@ export const generateClue = async (prompt) => {
 
           const data = await response.json();
           if (!data.text) throw new Error('Backend proxy mengembalikan respons kosong');
-          return data.text;
+          return { text: data.text, source: 'gemini' };
 
         } catch (err) {
           clearTimeout(timeoutId);
@@ -127,11 +135,6 @@ export const generateClue = async (prompt) => {
   }
 };
 
-/**
- * Generate clue and facts from Gemini based on place data
- * @param {Object} placeData - Data from Google Places API (name, address, etc.)
- * @returns {Promise<Object>} JSON containing clue, answer, difficulty, fun_fact, choices, lat, lng
- */
 /**
  * Tentukan difficulty dari popularitas (userRatingCount) relatif terhadap
  * tempat lain di kota yang sama. Makin banyak ulasan → makin terkenal → easy.
@@ -162,8 +165,9 @@ const normalizeName = (value = '') =>
  * Rakit clueData final dari output model mentah + data tempat.
  * Dipakai bersama oleh generateGameClue (single) dan generateGameCluesBatch
  * agar logika difficulty, distractor/choices, dan lat/lng tidak berbeda.
+ * `answer` dan `place_name` SELALU dipaksa sama dengan nama tempat asli.
  */
-const assembleClue = (raw, place, allPlaces = []) => {
+const assembleClue = (raw, place, allPlaces = [], source = 'unknown') => {
   const lat = place.lat
     ?? place.geometry?.location?.lat?.()
     ?? place.location?.lat?.();
@@ -172,7 +176,7 @@ const assembleClue = (raw, place, allPlaces = []) => {
     ?? place.geometry?.location?.lng?.()
     ?? place.location?.lng?.();
 
-  const answer = raw.answer || place.name;
+  const answer = place.name; // identifier tetap, tidak boleh diterjemahkan model
 
   const sameCategory = allPlaces.filter(
     p => p.name !== place.name && p.category === place.category
@@ -190,18 +194,21 @@ const assembleClue = (raw, place, allPlaces = []) => {
 
   return {
     ...raw,
+    place_name: place.name,
     answer,
     accepted_answers: raw.accepted_answers || [place.name, place.name.toLowerCase()],
     difficulty,
     choices,
     lat,
     lng,
+    source,
   };
 };
 
 /**
- * Generate clue untuk BANYAK tempat dalam SATU request Gemini.
- * Mengurangi jumlah request drastis (1 request untuk N tempat).
+ * Generate clue untuk BANYAK tempat dalam SATU request.
+ * Entri yang bahasanya salah/formatnya rusak dibuang per tempat.
+ * Kalau tidak ada satu pun yang valid, melempar ClueQualityError.
  * @param {Array} places - tempat yang mau dibuatkan clue (mis. 10)
  * @param {Array} allPlaces - seluruh tempat di kota (untuk distractor & difficulty)
  * @returns {Promise<Map<string, Object>>} map placeName -> clueData
@@ -214,57 +221,81 @@ export const generateGameCluesBatch = async (places, allPlaces = []) => {
     .join('\n');
 
   const prompt = `
-    Anda adalah AI pembuat kuis game geoguessr bernama "TebakinAja".
+    Anda adalah AI pembuat kuis game GeoGuessr bernama "TebakinAja".
     Buatkan 1 teka-teki untuk SETIAP tempat pada daftar berikut.
 
     DAFTAR TEMPAT:
     ${list}
 
-    ATURAN (berlaku untuk semua tempat):
-    - clue 2-3 kalimat, maksimal 280 karakter, fun dan relatable
-    - JANGAN sebut atau memuat potongan kata apa pun dari nama tempat di clue
-    - accepted_answers: variasi SPESIFIK & unik (nama lengkap, singkatan populer, versi tanpa awalan mall/plaza/the); minimal 2 kata ATAU akronim unik; JANGAN kata generik yang merujuk banyak tempat
-    - fun_fact: 1-2 kalimat, fakta yang bisa diverifikasi; hanya tulis yang kamu yakin benar, jangan mengarang tahun/angka/nama
-    - "answer" harus PERSIS sama dengan nama tempat
-    - "place_name" harus PERSIS sama dengan nama tempat pada daftar
+    ${LANGUAGE_RULES}
 
-    Respons HANYA JSON array (tanpa teks lain), urutan dan jumlah SAMA dengan daftar:
+    ATURAN IDENTITAS NAMA TEMPAT:
+    - "place_name" dan "answer" adalah IDENTIFIER TETAP, bukan teks yang boleh diterjemahkan atau diubah.
+    - Salin nama tempat PERSIS dari DAFTAR TEMPAT ke kedua field tersebut.
+    - DILARANG mengubah satu karakter pun: ejaan, kapitalisasi, spasi, tanda baca, atau bahasa.
+    - DILARANG transliterasi, penerjemahan, normalisasi, atau lokalisasi nama tempat.
+
+    ATURAN KONTEN:
+    - clue 2-3 kalimat, maksimal 280 karakter, fun dan relatable.
+    - JANGAN sebut atau memuat potongan kata apa pun dari nama tempat di clue.
+    - accepted_answers: variasi SPESIFIK & unik (nama lengkap, singkatan populer, versi tanpa awalan mall/plaza/the); minimal 2 kata ATAU akronim unik; JANGAN kata generik yang merujuk banyak tempat.
+    - fun_fact: 1-2 kalimat, fakta yang bisa diverifikasi; hanya tulis yang kamu yakin benar, jangan mengarang tahun/angka/nama.
+
+    FORMAT RESPONS:
+    - HANYA JSON array valid, tanpa Markdown, komentar, atau teks tambahan.
+    - Urutan dan jumlah objek HARUS SAMA dengan DAFTAR TEMPAT.
+
     [
       { "place_name": "Nama Tempat", "clue": "...", "answer": "Nama Tempat", "accepted_answers": ["..."], "fun_fact": "..." }
     ]
   `;
 
-  const responseText = await generateClue(prompt);
+  const { text: responseText, source } = await generateClue(prompt);
   const cleaned = responseText.replace(/```json/gi, '').replace(/```/g, '').trim();
 
   let arr;
   try {
     arr = JSON.parse(cleaned);
   } catch (parseError) {
-    throw new Error(`Batch JSON tidak valid: ${parseError.message}`);
+    throw new ClueQualityError(`Batch JSON tidak valid: ${parseError.message}`);
   }
 
   if (!Array.isArray(arr) || arr.length === 0) {
-    throw new Error('Batch hasil kosong atau bukan array');
+    throw new ClueQualityError('Batch hasil kosong atau bukan array');
   }
 
   const map = new Map();
+  let rejected = 0;
   places.forEach((place) => {
     const target = normalizeName(place.name);
     const raw = arr.find((a) =>
       (a.place_name && normalizeName(a.place_name) === target) ||
       (a.answer && normalizeName(a.answer) === target)
     );
-    if (raw) map.set(place.name, assembleClue(raw, place, allPlaces));
+    if (!raw) return;
+
+    const clue = assembleClue(raw, place, allPlaces, source);
+    if (isClueValid(clue, place.name)) {
+      map.set(place.name, clue);
+    } else {
+      rejected++;
+      console.warn(`[Gemini] "${place.name}" ditolak (bahasa/format, sumber: ${source})`);
+    }
   });
 
   if (map.size === 0) {
-    throw new Error('Tidak ada entri batch yang cocok dengan daftar tempat');
+    throw new ClueQualityError(`Tidak ada entri valid di batch (${rejected} ditolak)`);
   }
 
   return map;
 };
 
+/**
+ * Generate clue untuk SATU tempat.
+ * @param {Object} placeData - Data tempat (name, category, address, lat, lng, ...)
+ * @param {Array} otherPlaces - tempat lain di kota yang sama
+ * @returns {Promise<Object>} clueData
+ */
 export const generateGameClue = async (placeData, otherPlaces) => {
   try {
     const prompt = `
@@ -273,6 +304,8 @@ export const generateGameClue = async (placeData, otherPlaces) => {
       Nama Tempat: ${placeData.name}
       Kategori: ${placeData.category || 'tempat umum'}
       Alamat: ${placeData.address || 'Indonesia'}
+
+      ${LANGUAGE_RULES}
 
       ATURAN DIFFICULTY (wajib ikuti):
       - "easy": tempat yang SANGAT terkenal, dikenal hampir semua orang Indonesia (Monas, GBK, dsb)
@@ -320,26 +353,29 @@ export const generateGameClue = async (placeData, otherPlaces) => {
       }
     `;
 
-    const responseText = await generateClue(prompt);
+    const { text: responseText, source } = await generateClue(prompt);
     let jsonResult;
     try {
       jsonResult = JSON.parse(responseText.replace(/```json/gi, '').replace(/```/g, '').trim());
     } catch (parseError) {
       console.error("Failed to parse Gemini JSON:", parseError);
-      // Fallback
       jsonResult = {
         clue: `Tempat ikonik di sekitar ${placeData.address}. Sangat populer dikunjungi. Bisakah kamu menebaknya?`,
         answer: placeData.name,
         accepted_answers: [placeData.name, placeData.name.toLowerCase()],
         difficulty: "medium",
-        fun_fact: `Tempat ini adalah salah satu landmark kebanggaan kota.`
+        fun_fact: `Tempat ini adalah salah satu landmark kebanggaan kota.`,
+        is_fallback: true, // tetap dipakai main, tapi tidak pernah masuk cache
       };
     }
 
-    // Difficulty ditentukan dari data popularitas; model hanya fallback.
-    // assembleClue menyatukan difficulty, distractor/choices, dan lat/lng.
-    return assembleClue(jsonResult, placeData, otherPlaces);
+    const clue = assembleClue(jsonResult, placeData, otherPlaces, jsonResult.is_fallback ? 'fallback' : source);
+    if (!clue.is_fallback && !isClueValid(clue, placeData.name)) {
+      throw new ClueQualityError(`Clue "${placeData.name}" ditolak (bahasa/format, sumber: ${source})`);
+    }
+    return clue;
   } catch (error) {
+    if (error instanceof ClueQualityError) throw error;
     console.error("Gemini API Error:", error);
     throw new Error("Gagal mengambil data dari AI. Periksa API Key atau koneksi Anda.");
   }

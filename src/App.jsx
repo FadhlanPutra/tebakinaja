@@ -9,6 +9,8 @@ import ProfilePage from './components/ProfilePage';
 import { AnimatePresence } from 'framer-motion';
 import { useGameLogic } from './hooks/useGameLogic';
 import { Analytics } from '@vercel/analytics/react';
+import { warmCity } from './services/warmupService';
+window.warmCity = warmCity;
 
 const libraries = ['places'];
 
@@ -67,7 +69,7 @@ function App() {
   return (
     <GameProvider>
       <MainApp />
-      <Analytics />
+      <Analytics /> 
     </GameProvider>
   );
 }

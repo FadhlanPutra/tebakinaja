@@ -6,6 +6,7 @@ import { Settings, Timer, Trophy, HelpCircle } from 'lucide-react';
 import SettingsPage from './SettingsPage';
 import Swal from 'sweetalert2';
 import { LogOut } from 'lucide-react';
+import { playBgm, stopBgm, playSfx, preloadSounds } from '../services/soundService';
 
 const GameScreen = ({submitAnswer, nextRound}) => {
   const { dispatch } = useContext(GameContext);
@@ -20,10 +21,19 @@ const GameScreen = ({submitAnswer, nextRound}) => {
 
   const question = state.currentQuestion;
 
+  // Musik latar: mulai saat layar game terbuka, berhenti saat layar ditutup
+  // (keluar game atau masuk layar hasil). Looping diatur di soundService.
+  useEffect(() => {
+    preloadSounds();
+    playBgm();
+    return () => stopBgm();
+  }, []);
+
   // Deteksi waktu habis (time-up) — timerActive jadi false tanpa user submit
   useEffect(() => {
     if (!state.timerActive && question && lastAnswerStatus === null) {
       setLastAnswerStatus('timeout');
+      playSfx('wrong');
       dispatch({ type: 'TOGGLE_CLUE_MODAL', payload: true });
     }
   }, [state.timerActive, question]);
@@ -31,6 +41,8 @@ const GameScreen = ({submitAnswer, nextRound}) => {
   const handleSubmit = (method, data) => {
     const result = submitAnswer(method, data);
     setLastAnswerStatus(result.isCorrect ? 'correct' : 'wrong');
+    // isCorrect sudah mencakup jawaban "hampir tepat"
+    playSfx(result.isCorrect ? 'correct' : 'wrong');
     if (result.mapResultStatus) setMapResultStatus(result.mapResultStatus);
     if (result.textResultStatus) setTextResultStatus(result.textResultStatus);
     dispatch({ type: 'TOGGLE_CLUE_MODAL', payload: true });

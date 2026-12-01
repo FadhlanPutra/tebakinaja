@@ -8,6 +8,7 @@ import { updateUserData, getUserData } from '../services/tokenService';
 import { increment } from 'firebase/firestore';
 import { useContext } from 'react';
 import { GameContext } from '../context/GameContext';
+import { playSfx } from '../services/soundService';
 
 const ResultScreen = () => {
   const { state, dispatch } = useContext(GameContext);
@@ -29,6 +30,11 @@ const ResultScreen = () => {
       setLoadingLeaderboard(false);
     }
   };
+
+  // Suara game selesai: sekali saat layar hasil muncul
+  useEffect(() => {
+    playSfx('finish');
+  }, []);
 
   useEffect(() => {
     if (state.score > 0 && !scoreSaved.current && state.nickname) {

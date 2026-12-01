@@ -31,7 +31,7 @@ export const generateClue = async (prompt) => {
       throw new Error('Fallback Nutaraline tidak tersedia: VITE_BACKEND_URL kosong');
     }
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
     try {
       const res = await fetch(`${BACKEND_URL}/api/fall/nutaraline`, {
         method: 'POST',
@@ -63,7 +63,7 @@ export const generateClue = async (prompt) => {
       const MODEL = import.meta.env.VITE_GEMINI_MODEL || "gemini-3.1-flash-lite";
       const model = genAI.getGenerativeModel({ model: MODEL });
 
-      const generateWithRetry = async (model, payload, maxRetries = 3) => {
+      const generateWithRetry = async (model, payload, maxRetries = 1) => {
         for (let i = 0; i < maxRetries; i++) {
           try {
             return await model.generateContent(payload);
@@ -87,7 +87,7 @@ export const generateClue = async (prompt) => {
       // Gemini dicoba 1x saja (backend juga 1x, tanpa retry). Gagal apa pun,
       // termasuk 429/503 -> langsung fallback ke Nutaraline. Timeout > timeout backend (12 dtk).
       const MAX_RETRIES = 1;
-      const TIMEOUT_MS = 15000;
+      const TIMEOUT_MS = 12000;
 
       for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
         const controller = new AbortController();

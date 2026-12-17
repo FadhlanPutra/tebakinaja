@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { isClueValid } from './clueValidator';
+import { aiFetch } from './apiClient';
 
 /**
  * Dilempar saat hasil model ditolak (JSON rusak, bahasa salah, tidak ada entri valid).
@@ -30,31 +31,13 @@ export const generateClue = async (prompt) => {
     if (!BACKEND_URL) {
       throw new Error('Fallback Nutaraline tidak tersedia: VITE_BACKEND_URL kosong');
     }
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 20000);
-    try {
-      const res = await fetch(`${BACKEND_URL}/api/fall/nutaraline`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-App-Token': import.meta.env.VITE_APP_SECRET_TOKEN,
-        },
-        body: JSON.stringify({ prompt }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        throw new Error(`Nutaraline fallback gagal: ${res.status} ${errText}`);
-      }
-      const data = await res.json();
-      if (!data.text) throw new Error('Nutaraline fallback: respons kosong');
-      return { text: data.text, source: 'nutaraline' };
-    } catch (err) {
-      clearTimeout(timeoutId);
-      throw err;
+    const res = await aiFetch('/api/fall/nutaraline', { prompt }, 20000);
+    if (!res.ok) {
+      throw new Error(`Nutaraline fallback gagal: ${res.status} ${await res.text().catch(() => '')}`);
     }
+    const data = await res.json();
+    if (!data.text) throw new Error('Nutaraline fallback: respons kosong');
+    return { text: data.text, source: 'nutaraline' };
   };
 
   try {
@@ -84,50 +67,11 @@ export const generateClue = async (prompt) => {
 
       return { text: result.response.text(), source: 'gemini' };
     } else {
-      // Gemini dicoba 1x saja (backend juga 1x, tanpa retry). Gagal apa pun,
-      // termasuk 429/503 -> langsung fallback ke Nutaraline. Timeout > timeout backend (12 dtk).
-      const MAX_RETRIES = 1;
-      const TIMEOUT_MS = 12000;
-
-      for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
-
-        try {
-          const response = await fetch(`${BACKEND_URL}/api/generate-clue`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-App-Token': import.meta.env.VITE_APP_SECRET_TOKEN,
-            },
-            body: JSON.stringify({ prompt }),
-            signal: controller.signal,
-          });
-
-          clearTimeout(timeoutId);
-
-          if (!response.ok) {
-            const errorText = await response.text().catch(() => '');
-            throw new Error(`Gagal memanggil backend proxy: ${response.status} ${response.statusText}. ${errorText}`);
-          }
-
-          const data = await response.json();
-          if (!data.text) throw new Error('Backend proxy mengembalikan respons kosong');
-          return { text: data.text, source: 'gemini' };
-
-        } catch (err) {
-          clearTimeout(timeoutId);
-
-          const isTimeout = err.name === 'AbortError';
-          console.warn(`[GeminiService] Attempt ${attempt} failed (${isTimeout ? 'timeout' : err.message})`);
-
-          if (attempt === MAX_RETRIES) {
-            throw new Error('Gagal mengambil data dari Gemini setelah beberapa percobaan.');
-          }
-
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
-      }
+      const response = await aiFetch('/api/generate-clue', { prompt }, 12000);
+      if (!response.ok) throw new Error(`Gagal memanggil backend proxy: ${response.status}`);
+      const data = await response.json();
+      if (!data.text) throw new Error('Backend proxy mengembalikan respons kosong');
+      return { text: data.text, source: 'gemini' };
     }
   } catch (geminiError) {
     console.warn('[GeminiService] Gemini gagal, fallback ke Nutaraline:', geminiError?.message);

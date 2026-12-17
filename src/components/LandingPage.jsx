@@ -7,6 +7,7 @@ import { updateUserData } from '../services/tokenService';
 import { authRestoreSession } from '../services/authService';
 import SettingsPage from './SettingsPage';
 import { getOrCreateToken, getUserData } from '../services/tokenService';
+import { aiFetch } from '../services/apiClient';
 
 const MapIllustration = () => {
   const pins = [
@@ -53,45 +54,18 @@ const LandingPage = () => {
   const [isValidating, setIsValidating] = useState(false);
 
   const validateNickname = async (name) => {
-    const BACKEND_URL = import.meta.env.VITE_BACKEND_URL?.replace('/api/generate-clue', '') || '';
-    const MAX_RETRIES = 1;
-    const TIMEOUT_MS = 10000;
-
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-      dispatch({ type: 'SET_LOADING', payload: { status: true, message: `Memeriksa nickname...` } });
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
-      try {
-        const response = await fetch(`${BACKEND_URL}/api/validate-nickname`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-App-Token': import.meta.env.VITE_APP_SECRET_TOKEN,
-          },
-          body: JSON.stringify({ nickname: name }),
-          signal: controller.signal,
-        });
-        clearTimeout(timeoutId);
-        if (!response.ok) {
-          dispatch({ type: 'SET_LOADING', payload: { status: false } });
-          return true;
-        }
-        const data = await response.json();
-        dispatch({ type: 'SET_LOADING', payload: { status: false } });
-        return data.appropriate ?? true;
-      } catch (err) {
-        clearTimeout(timeoutId);
-        const isTimeout = err.name === 'AbortError';
-        console.warn(`[validateNickname] Attempt ${attempt} failed (${isTimeout ? 'timeout 5s' : err.message})`);
-        if (attempt === MAX_RETRIES) {
-          dispatch({ type: 'SET_LOADING', payload: { status: false } });
-          return true; // fallback: allow setelah semua retry gagal
-        }
-        await new Promise(res => setTimeout(res, 500));
-      }
+    dispatch({ type: 'SET_LOADING', payload: { status: true, message: `Memeriksa nickname...` } });
+    try {
+      const res = await aiFetch('/api/validate-nickname', { nickname: name }, 10000);
+      if (!res.ok) return true;
+      const data = await res.json();
+      return data.appropriate ?? true;
+    } catch (err) {
+      console.warn('[validateNickname]', err.message);
+      return true;
+    } finally {
+      dispatch({ type: 'SET_LOADING', payload: { status: false } });
     }
-    dispatch({ type: 'SET_LOADING', payload: { status: false } });
-    return true;
   };
 
   useEffect(() => {

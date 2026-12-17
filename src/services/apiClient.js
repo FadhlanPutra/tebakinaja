@@ -81,4 +81,7 @@ const send = async (path, body, timeoutMs, retry = true) => {
 
 // Token cuma sekali pakai, jadi request harus antre.
 export const aiFetch = (path, body, timeoutMs) => {
-  const run = queue.then(() =>
+  const run = queue.then(() => send(path, body, timeoutMs));
+  queue = run.catch(() => {});
+  return run;
+};
